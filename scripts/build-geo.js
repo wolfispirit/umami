@@ -3,7 +3,9 @@ import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
 import https from 'https';
-import { list } from 'tar';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { entries } from 'tar';
 import zlib from 'zlib';
 
 if (process.env.SKIP_BUILD_GEO) {
@@ -42,11 +44,14 @@ if (!fs.existsSync(dest)) {
 const isDirectMmdb = url.endsWith('.mmdb');
 
 // Download handler for compressed tar.gz files
+// tar 8 reads archives through entries() (async iterator), no longer through a piped list() stream
 const downloadCompressed = url =>
-  new Promise(resolve => {
-    https.get(url, res => {
-      resolve(res.pipe(zlib.createGunzip({})).pipe(list()));
-    });
+  new Promise((resolve, reject) => {
+    https
+      .get(url, res => {
+        resolve(res.pipe(zlib.createGunzip({})));
+      })
+      .on('error', reject);
   });
 
 // Download handler for direct .mmdb files
@@ -86,26 +91,16 @@ if (isDirectMmdb) {
   });
 } else {
   downloadCompressed(url)
-    .then(
-      res =>
-        new Promise((resolve, reject) => {
-          res.on('entry', entry => {
-            if (entry.path.endsWith('.mmdb')) {
-              const filename = path.join(dest, path.basename(entry.path));
-              entry.pipe(fs.createWriteStream(filename));
+    .then(async res => {
+      for await (const entry of entries(res)) {
+        if (entry.path.endsWith('.mmdb')) {
+          const filename = path.join(dest, path.basename(entry.path));
+          await pipeline(Readable.fromWeb(entry.body), fs.createWriteStream(filename));
 
-              console.log('Saved geo database:', filename);
-            }
-          });
-
-          res.on('error', e => {
-            reject(e);
-          });
-          res.on('finish', () => {
-            resolve();
-          });
-        }),
-    )
+          console.log('Saved geo database:', filename);
+        }
+      }
+    })
     .catch(e => {
       console.error('Failed to download geo database:', e);
       process.exit(1);
